@@ -216,7 +216,7 @@ def is_ephemeral_reply(invocation_kind: ChannelKind) -> bool:
 
 def is_ephemeral_mute_command_reply(invocation_kind: ChannelKind) -> bool:
     """
-    Ephemeral slash ack for /mute_user.
+    Ephemeral slash ack for /mute_user and /unmute_user.
 
     In public channels the audit log is the shared record; in mod-commands
     ModeratorNotifier posts the visible notice — the slash reply is private.

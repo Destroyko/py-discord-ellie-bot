@@ -15,7 +15,6 @@ from core.channel_context import (
     InvocationContext,
     assert_commands_allowed_in_channel,
     is_ephemeral_mute_command_reply,
-    is_ephemeral_reply,
     is_forum_invocation,
     resolve_invocation_channel,
     resolve_mute_target,
@@ -284,11 +283,15 @@ class ChannelMutesCog(commands.Cog):
             inv_kind = invocation.kind
             assert_commands_allowed_in_channel(invocation.kind)
 
-            await defer_moderator(interaction, invocation_kind=invocation.kind)
-
+            unmute_reply_ephemeral = is_ephemeral_mute_command_reply(invocation.kind)
             target_member = await resolve_user(guild, user)
 
             if channel is not None:
+                await defer_moderator(
+                    interaction,
+                    invocation_kind=invocation.kind,
+                    ephemeral=unmute_reply_ephemeral,
+                )
                 target = resolve_mute_target(invocation, channel, scope, self.config)
                 overwrite_channel = target.overwrite_channel
                 place = scope_place_phrase(target.scope, overwrite_channel.mention)
@@ -353,13 +356,18 @@ class ChannelMutesCog(commands.Cog):
                         moderator=moderator,
                         records=records,
                     )
-                    await interaction.followup.send(
+                    await interaction.response.send_message(
                         embed=confirm_embed,
                         view=view,
                         ephemeral=True,
                     )
                     return
 
+                await defer_moderator(
+                    interaction,
+                    invocation_kind=invocation.kind,
+                    ephemeral=unmute_reply_ephemeral,
+                )
                 result = await self.service.unmute_records_batch(
                     guild=guild,
                     target=target_member,
@@ -384,20 +392,33 @@ class ChannelMutesCog(commands.Cog):
             )
             avatar = moderator.avatar or moderator.default_avatar
             embed.set_author(name=moderator.name, icon_url=avatar.url)
-            ephemeral = is_ephemeral_reply(invocation.kind)
             if interaction.response.is_done():
-                await interaction.followup.send(embed=embed, ephemeral=ephemeral)
+                await interaction.followup.send(
+                    embed=embed,
+                    ephemeral=unmute_reply_ephemeral,
+                )
             else:
-                await interaction.response.send_message(embed=embed, ephemeral=ephemeral)
+                await interaction.response.send_message(
+                    embed=embed,
+                    ephemeral=unmute_reply_ephemeral,
+                )
         except ValidationError as exc:
             if inv_kind is not None:
                 await reply_validation(
-                    interaction, exc.message, config=self.config, invocation_kind=inv_kind
+                    interaction,
+                    exc.message,
+                    config=self.config,
+                    invocation_kind=inv_kind,
+                    ephemeral=is_ephemeral_mute_command_reply(inv_kind),
                 )
         except Exception as exc:
             if inv_kind is not None:
                 await reply_internal_error(
-                    interaction, exc, config=self.config, invocation_kind=inv_kind
+                    interaction,
+                    exc,
+                    config=self.config,
+                    invocation_kind=inv_kind,
+                    ephemeral=is_ephemeral_mute_command_reply(inv_kind),
                 )
 
     @app_commands.command(

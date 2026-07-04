@@ -101,19 +101,38 @@ class UnmuteConfirmView(discord.ui.View):
         _button: discord.ui.Button,
     ) -> None:
         await interaction.response.defer(ephemeral=True)
-        await self._service.unmute_records_batch(
+        result = await self._service.unmute_records_batch(
             guild=self._guild,
             target=self._target,
             moderator=self._moderator,
             records=self._records,
         )
         self.stop()
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+        if result.failed and not result.succeeded:
+            color = discord.Color.red()
+        elif result.failed:
+            color = discord.Color.orange()
+        else:
+            color = discord.Color.green()
+
+        summary_embed = discord.Embed(
+            description=format_batch_summary(result),
+            color=color,
+        )
         try:
-            await interaction.delete_original_response()
+            await interaction.edit_original_response(embed=summary_embed, view=self)
         except discord.HTTPException:
             logger.warning(
-                "Could not delete bulk unmute confirmation message",
+                "Could not edit bulk unmute confirmation message",
                 exc_info=True,
+            )
+            await interaction.followup.send(
+                embed=summary_embed,
+                ephemeral=True,
             )
 
     @discord.ui.button(label="Отмена", style=discord.ButtonStyle.danger)
@@ -122,6 +141,7 @@ class UnmuteConfirmView(discord.ui.View):
         interaction: discord.Interaction,
         _button: discord.ui.Button,
     ) -> None:
+        self.stop()
         for child in self.children:
             if isinstance(child, discord.ui.Button):
                 child.disabled = True
