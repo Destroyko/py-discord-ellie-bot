@@ -9,7 +9,6 @@ import pytest
 
 from core.config_loader import AppConfig
 from core.startup_checks import collect_guild_mute_permission_issues
-from modules.media_cleanup.config import MediaCleanupConfig
 from tests.conftest import app_config, make_guild_me, make_text_channel
 
 
