@@ -1,6 +1,11 @@
-guild_id: 711213558532407368
+guild_id: 633759687845740545
 database_path: data/bot.db
 log_level: INFO
 prefix: "!"
-moderator_commands_channel_id: 1510269617472278642
-bot_logs_channel_id: 1510269493606223984
+#moderator_commands_channel_id: 1513459096760877086 # test
+moderator_commands_channel_id: 642141953286340608 # prod
+#bot_logs_channel_id: 1513459240575041596 # test
+bot_logs_channel_id: 661228469895561237 # prod
+mention_gif_enabled: true
+mention_gif_cooldown_seconds: 600
+mention_gifs_dir: assets/mention_gifs
