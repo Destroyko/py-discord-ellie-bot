@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +10,7 @@ import discord
 import pytest
 
 from core.config_loader import AppConfig
+from core.exceptions import DuplicateMuteError
 from database.models import ChannelMute
 from modules.channel_mutes.mute_scope import MuteScope
 from modules.channel_mutes.permissions_bits import (
@@ -23,7 +25,7 @@ from modules.channel_mutes.permissions_bits import (
     scope_bit_pairs,
 )
 from modules.channel_mutes.repository import ChannelMuteRepository
-from modules.channel_mutes.service import ChannelMuteService, UnmuteSource
+from modules.channel_mutes.service import ChannelMuteService, KeyedLocks, UnmuteSource
 from modules.channel_mutes.unmute_outcome import UnmuteOutcome
 from modules.channel_mutes.user_presence import UserPresence
 from tests.conftest import (
@@ -846,3 +848,171 @@ class TestForumMute:
         assert pairs == [
             (SNAPSHOT_KEY_SEND_MESSAGES_IN_THREADS, SEND_MESSAGES_IN_THREADS_BIT)
         ]
+
+
+class TestKeyedLocks:
+    async def test_same_key_runs_one_at_a_time(self) -> None:
+        locks = KeyedLocks()
+        key = (100, 400, 50, "chat_only")
+        order: list[str] = []
+
+        async def worker(name: str) -> None:
+            async with locks.acquire(key):
+                order.append(f"{name}:start")
+                await asyncio.sleep(0.01)
+                order.append(f"{name}:end")
+
+        await asyncio.gather(worker("a"), worker("b"))
+
+        assert order == ["a:start", "a:end", "b:start", "b:end"]
+
+    async def test_different_keys_do_not_block(self) -> None:
+        locks = KeyedLocks()
+        order: list[str] = []
+
+        async def worker(name: str, user_id: int) -> None:
+            async with locks.acquire((100, 400, user_id, "chat_only")):
+                order.append(f"{name}:start")
+                await asyncio.sleep(0.01)
+                order.append(f"{name}:end")
+
+        await asyncio.gather(worker("a", 50), worker("b", 51))
+
+        assert order == ["a:start", "b:start", "a:end", "b:end"]
+
+    async def test_lock_dropped_after_use(self) -> None:
+        locks = KeyedLocks()
+        key = (100, 400, 50, "chat_only")
+
+        async with locks.acquire(key):
+            assert key in locks._locks
+
+        assert locks._locks == {}
+        assert locks._users == {}
+
+
+class TestMuteChannelConcurrency:
+    async def test_parallel_mutes_same_key_extend_instead_of_failing(
+        self,
+        service: ChannelMuteService,
+        overwrite_mgr: MagicMock,
+        mute_repo: ChannelMuteRepository,
+    ) -> None:
+        guild, channel = _guild_and_channel()
+        target = make_member(member_id=50)
+        mod = make_member(member_id=60, role_ids=(10,))
+
+        async def slow_apply(*_a: object, **_k: object) -> list:
+            await asyncio.sleep(0.01)
+            return [(SNAPSHOT_KEY_SEND_MESSAGES, SEND_MESSAGES_BIT)]
+
+        overwrite_mgr.apply_mute = AsyncMock(side_effect=slow_apply)
+
+        results = await asyncio.gather(
+            service.mute_channel(
+                guild=guild,
+                channel=channel,
+                target=target,
+                moderator=mod,
+                duration_delta=timedelta(hours=1),
+                duration_text="1h",
+                reason="spam",
+                scope=MuteScope.CHAT_ONLY,
+            ),
+            service.mute_channel(
+                guild=guild,
+                channel=channel,
+                target=target,
+                moderator=mod,
+                duration_delta=timedelta(hours=2),
+                duration_text="2h",
+                reason="spam",
+                scope=MuteScope.CHAT_ONLY,
+            ),
+        )
+
+        assert sorted(extended for _, extended in results) == [False, True]
+        assert len(mute_repo.list_for_user_in_channel(100, 400, 50)) == 1
+        # The second command waited for the first, so it took the extend path
+        # instead of re-reading permissions and applying the deny again.
+        assert overwrite_mgr.apply_mute.await_count == 1
+        overwrite_mgr.rollback_after_failed_db.assert_not_awaited()
+
+    async def test_duplicate_insert_extends_and_keeps_deny(
+        self,
+        service: ChannelMuteService,
+        overwrite_mgr: MagicMock,
+        mute_repo: ChannelMuteRepository,
+    ) -> None:
+        """Record appeared between the existence check and the insert."""
+        guild, channel = _guild_and_channel()
+        target = make_member(member_id=50)
+        mod = make_member(member_id=60, role_ids=(10,))
+
+        winner = mute_repo.insert(
+            sample_mute(
+                mute_id=None,
+                guild_id=100,
+                channel_id=400,
+                user_id=50,
+                scope=MuteScope.CHAT_ONLY,
+            )
+        )
+
+        real_get_by_keys = mute_repo.get_by_keys
+        seen: list[int] = []
+
+        def racing_get_by_keys(*args: object, **kwargs: object) -> ChannelMute | None:
+            seen.append(1)
+            if len(seen) == 1:
+                return None
+            return real_get_by_keys(*args, **kwargs)  # type: ignore[arg-type]
+
+        mute_repo.get_by_keys = racing_get_by_keys  # type: ignore[method-assign]
+
+        saved, extended = await service.mute_channel(
+            guild=guild,
+            channel=channel,
+            target=target,
+            moderator=mod,
+            duration_delta=timedelta(hours=5),
+            duration_text="5h",
+            reason="spam",
+            scope=MuteScope.CHAT_ONLY,
+        )
+
+        assert extended is True
+        assert saved.id == winner.id
+        assert saved.expire_at > winner.expire_at
+        mute_repo.get_by_keys = real_get_by_keys  # type: ignore[method-assign]
+        assert len(mute_repo.list_for_user_in_channel(100, 400, 50)) == 1
+        overwrite_mgr.rollback_after_failed_db.assert_not_awaited()
+
+    async def test_duplicate_without_record_rolls_back(
+        self,
+        service: ChannelMuteService,
+        overwrite_mgr: MagicMock,
+        mute_repo: ChannelMuteRepository,
+    ) -> None:
+        guild, channel = _guild_and_channel()
+        target = make_member(member_id=50)
+        mod = make_member(member_id=60, role_ids=(10,))
+
+        def duplicate_insert(_mute: ChannelMute) -> ChannelMute:
+            raise DuplicateMuteError("duplicate")
+
+        mute_repo.insert = duplicate_insert  # type: ignore[method-assign]
+
+        with pytest.raises(DuplicateMuteError):
+            await service.mute_channel(
+                guild=guild,
+                channel=channel,
+                target=target,
+                moderator=mod,
+                duration_delta=timedelta(hours=1),
+                duration_text="1h",
+                reason=None,
+                scope=MuteScope.CHAT_ONLY,
+            )
+
+        overwrite_mgr.rollback_after_failed_db.assert_awaited_once()

@@ -6,6 +6,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from core.exceptions import DuplicateMuteError
 from database.database import Database
 from database.models import ChannelMute
 from modules.channel_mutes.mute_scope import MuteScope
@@ -137,3 +138,21 @@ class TestChannelMuteRepository:
         assert active_list[0].channel_id == 401
         expired_list = repo.list_expired(100)
         assert any(m.channel_id == 402 for m in expired_list)
+
+
+class TestInsertUniqueKey:
+    def test_duplicate_key_raises_duplicate_mute_error(
+        self, mute_repo: ChannelMuteRepository
+    ) -> None:
+        mute_repo.insert(sample_mute(mute_id=None, scope=MuteScope.CHAT_ONLY))
+
+        with pytest.raises(DuplicateMuteError):
+            mute_repo.insert(sample_mute(mute_id=None, scope=MuteScope.CHAT_ONLY))
+
+    def test_other_scope_is_not_a_duplicate(
+        self, mute_repo: ChannelMuteRepository
+    ) -> None:
+        mute_repo.insert(sample_mute(mute_id=None, scope=MuteScope.CHAT_ONLY))
+        mute_repo.insert(sample_mute(mute_id=None, scope=MuteScope.THREADS_ONLY))
+
+        assert len(mute_repo.list_for_user_in_channel(100, 400, 50)) == 2

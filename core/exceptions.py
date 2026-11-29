@@ -39,3 +39,7 @@ class DiscordActionError(BotError):
     def __init__(self, message: str) -> None:
         self.message = message
         super().__init__(message)
+
+
+class DuplicateMuteError(BotError):
+    """A mute record for this guild/channel/user/scope already exists."""

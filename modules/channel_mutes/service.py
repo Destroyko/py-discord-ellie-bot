@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
@@ -12,7 +14,7 @@ import discord
 
 from core.channel_context import MuteChannel
 from core.config_loader import AppConfig
-from core.exceptions import DiscordActionError, ValidationError
+from core.exceptions import DiscordActionError, DuplicateMuteError, ValidationError
 from database.models import ChannelMute
 from modules.channel_mutes.audit_log import AuditAction, AuditLog
 from modules.channel_mutes.dm_notifier import DmNotifier
@@ -44,6 +46,51 @@ logger = logging.getLogger("ellie_bot")
 ScheduleCallback = Callable[[int, datetime], Awaitable[None]]
 CancelCallback = Callable[[int], Awaitable[None]]
 
+#: (guild_id, channel_id, user_id, scope) — the DB unique key of a mute record.
+MuteKey = tuple[int, int, int, str]
+
+
+def mute_lock_key(
+    guild_id: int,
+    channel_id: int,
+    user_id: int,
+    scope: MuteScope,
+) -> MuteKey:
+    """Build the per-record lock key (mirrors the channel_mutes unique key)."""
+    return (guild_id, channel_id, user_id, scope.value)
+
+
+class KeyedLocks:
+    """
+    Per-key asyncio locks, created on demand and dropped when unused.
+
+    Serializes mute/unmute operations that touch the same record, so the
+    read-then-write window around Discord API calls cannot interleave.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[MuteKey, asyncio.Lock] = {}
+        self._users: dict[MuteKey, int] = {}
+
+    @asynccontextmanager
+    async def acquire(self, key: MuteKey) -> AsyncIterator[None]:
+        """Hold the lock for ``key`` for the duration of the block."""
+        lock = self._locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._locks[key] = lock
+        self._users[key] = self._users.get(key, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._users[key] - 1
+            if remaining > 0:
+                self._users[key] = remaining
+            else:
+                self._users.pop(key, None)
+                self._locks.pop(key, None)
+
 
 class UnmuteSource(Enum):
     """Origin of an unmute operation."""
@@ -74,6 +121,7 @@ class ChannelMuteService:
         self._audit = audit_log or AuditLog(bot, config)
         self._on_scheduled: ScheduleCallback | None = None
         self._on_cancelled: CancelCallback | None = None
+        self._locks = KeyedLocks()
 
     def set_scheduler_hooks(
         self,
@@ -102,8 +150,37 @@ class ChannelMuteService:
         ``channel`` is the channel whose overwrites are edited (the parent text
         or forum channel when the moderator targeted a thread).
 
+        Serialized per mute key: concurrent commands for the same target wait
+        instead of racing between the "already muted?" check and the insert.
+
         :returns: (mute record, was_extended)
         """
+        key = mute_lock_key(guild.id, channel.id, target.id, scope)
+        async with self._locks.acquire(key):
+            return await self._mute_channel_locked(
+                guild=guild,
+                channel=channel,
+                target=target,
+                moderator=moderator,
+                duration_delta=duration_delta,
+                duration_text=duration_text,
+                reason=reason,
+                scope=scope,
+            )
+
+    async def _mute_channel_locked(
+        self,
+        *,
+        guild: discord.Guild,
+        channel: MuteChannel,
+        target: discord.Member,
+        moderator: discord.Member,
+        duration_delta: Any,
+        duration_text: str,
+        reason: str | None,
+        scope: MuteScope,
+    ) -> tuple[ChannelMute, bool]:
+        """Mute/extend body; caller holds the lock for this mute key."""
         expire_at = compute_expire_at(duration_delta)
         now = datetime.now(timezone.utc)
         existing = self._repo.get_by_keys(guild.id, channel.id, target.id, scope)
@@ -162,11 +239,39 @@ class ChannelMuteService:
             assert saved.id is not None
             if self._on_scheduled:
                 await self._on_scheduled(saved.id, saved.expire_at)
-        except Exception:
-            if discord_modified and applied_pairs:
-                await self._overwrite.rollback_after_failed_db(
-                    channel, target, snapshot, applied_pairs
+        except DuplicateMuteError:
+            duplicate = self._repo.get_by_keys(guild.id, channel.id, target.id, scope)
+            if duplicate is None:
+                await self._rollback_applied(
+                    channel, target, snapshot, applied_pairs, discord_modified
                 )
+                raise
+            # Another writer created the record while we were calling Discord.
+            # The deny bits are already in place and belong to that record, so
+            # extend it instead of rolling our own (identical) overwrite back.
+            logger.warning(
+                "Duplicate mute record for user %s in channel %s (scope %s); "
+                "extending the existing one",
+                target.id,
+                channel.id,
+                scope.value,
+            )
+            return await self._extend_mute(
+                existing=duplicate,
+                guild=guild,
+                channel=channel,
+                target=target,
+                moderator=moderator,
+                expire_at=expire_at,
+                duration_text=duration_text,
+                reason=reason,
+                now=now,
+                scope=scope,
+            )
+        except Exception:
+            await self._rollback_applied(
+                channel, target, snapshot, applied_pairs, discord_modified
+            )
             raise
 
         await self._dm.send_mute_issued(
@@ -431,6 +536,26 @@ class ChannelMuteService:
         )
 
     async def _unmute_record_core(
+        self,
+        guild: discord.Guild,
+        record: ChannelMute,
+        target: discord.Member,
+        *,
+        source: UnmuteSource,
+        moderator: discord.Member | None = None,
+    ) -> bool:
+        """Remove one mute record, serialized against mutes for the same key."""
+        key = mute_lock_key(guild.id, record.channel_id, target.id, record.scope)
+        async with self._locks.acquire(key):
+            return await self._unmute_record_locked(
+                guild,
+                record,
+                target,
+                source=source,
+                moderator=moderator,
+            )
+
+    async def _unmute_record_locked(
         self,
         guild: discord.Guild,
         record: ChannelMute,
@@ -783,6 +908,20 @@ class ChannelMuteService:
             record.user_id,
         )
         return UnmuteOutcome.DELETED_USER
+
+    async def _rollback_applied(
+        self,
+        channel: MuteChannel,
+        target: discord.Member,
+        snapshot: dict[str, Any] | None,
+        applied_pairs: list[BitPair],
+        discord_modified: bool,
+    ) -> None:
+        """Revert overwrite bits this call applied after a failed DB write."""
+        if discord_modified and applied_pairs:
+            await self._overwrite.rollback_after_failed_db(
+                channel, target, snapshot, applied_pairs
+            )
 
     def _capture_snapshot(
         self,

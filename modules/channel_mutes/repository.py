@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from datetime import datetime, timezone
 from typing import Any
 
+from core.exceptions import DuplicateMuteError
 from database.database import Database
 from database.models import ChannelMute
 from modules.channel_mutes.mute_scope import MuteScope, scope_from_stored_value
@@ -52,30 +54,41 @@ class ChannelMuteRepository:
         self._db = database
 
     def insert(self, mute: ChannelMute) -> ChannelMute:
-        """Insert a new mute record and return it with id."""
+        """
+        Insert a new mute record and return it with id.
+
+        :raises DuplicateMuteError: a record with the same
+            (guild, channel, user, scope) key already exists.
+        """
         conn = self._db.connect()
         snapshot_json = (
             json.dumps(mute.overwrite_snapshot) if mute.overwrite_snapshot is not None else None
         )
-        cursor = conn.execute(
-            """
-            INSERT INTO channel_mutes (
-                guild_id, channel_id, user_id, moderator_id,
-                reason, created_at, expire_at, overwrite_snapshot, scope
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                mute.guild_id,
-                mute.channel_id,
-                mute.user_id,
-                mute.moderator_id,
-                mute.reason,
-                _to_iso(mute.created_at),
-                _to_iso(mute.expire_at),
-                snapshot_json,
-                mute.scope.value,
-            ),
-        )
+        try:
+            cursor = conn.execute(
+                """
+                INSERT INTO channel_mutes (
+                    guild_id, channel_id, user_id, moderator_id,
+                    reason, created_at, expire_at, overwrite_snapshot, scope
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mute.guild_id,
+                    mute.channel_id,
+                    mute.user_id,
+                    mute.moderator_id,
+                    mute.reason,
+                    _to_iso(mute.created_at),
+                    _to_iso(mute.expire_at),
+                    snapshot_json,
+                    mute.scope.value,
+                ),
+            )
+        except sqlite3.IntegrityError as exc:
+            raise DuplicateMuteError(
+                f"Mute already exists for guild={mute.guild_id} "
+                f"channel={mute.channel_id} user={mute.user_id} scope={mute.scope.value}"
+            ) from exc
         conn.commit()
         mute_id = int(cursor.lastrowid)
         result = self.get_by_id(mute_id)
